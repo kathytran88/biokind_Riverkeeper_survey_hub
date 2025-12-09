@@ -1,0 +1,8 @@
+SILHOUETTE SCORE (25 Selected Features)
+============================================================
+
+Score: 0.3555
+Range: -1 to 1 (higher is better)
+
+Interpretation:
+[REASONABLE] - Clusters have some structure

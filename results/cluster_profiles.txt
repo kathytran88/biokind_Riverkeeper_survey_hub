@@ -1,0 +1,55 @@
+Cluster Profiles - Top Distinguishing Features (25 Selected Columns)
+======================================================================
+
+
+Cluster 0
+--------------------
+toadd_restore_nature: 0.97
+toadd_extinction: 0.93
+toadd_fish_decline: 0.90
+toadd_water_qual: 0.89
+toadd_safe_water: 0.89
+why_protect_future: 0.87
+why_oppto_advocate: 0.78
+toadd_dam_control: 0.77
+pers_drink_tap: 0.76
+why_legal: 0.76
+
+Cluster 1
+--------------------
+why_heal_hudson: 0.27
+why_oppto_advocate: 0.24
+toadd_restore_nature: 0.08
+pers_timein_water: 0.06
+pers_drink_tap: 0.06
+toadd_fish_decline: 0.06
+toadd_water_qual: 0.05
+toadd_extinction: 0.05
+toadd_safe_water: 0.05
+why_protect_future: 0.04
+
+Cluster 2
+--------------------
+why_pollution: 0.94
+toadd_restore_nature: 0.83
+why_protect_future: 0.76
+why_clean_water: 0.71
+toadd_restore_habitat: 0.71
+why_wildlife: 0.69
+pers_timein_water: 0.68
+why_heal_hudson: 0.67
+why_legal: 0.60
+pers_drink_tap: 0.56
+
+Cluster 3
+--------------------
+pers_superfund_site: 1.00
+why_heal_hudson: 0.60
+why_oppto_advocate: 0.40
+why_protect_future: 0.24
+why_clean_water: 0.24
+pers_drink_tap: 0.24
+toadd_restore_nature: 0.24
+why_wildlife: 0.22
+why_legal: 0.22
+toadd_fish_decline: 0.22

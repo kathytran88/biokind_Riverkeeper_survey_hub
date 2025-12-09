@@ -1,0 +1,414 @@
+#!/usr/bin/env python3
+"""
+FastAPI running inside Modal with direct volume access.
+"""
+import modal
+import pandas as pd
+import json
+import os
+from datetime import datetime
+from typing import Dict, Any
+from neon_update_datalake import update_neon_table, rename_df_columns, display_datalake_summary, getengine, getdatalakename, getconnectionstring 
+
+# Create Modal app
+app = modal.App("survey-fastapi")
+
+# Reference existing volume
+vol = modal.Volume.from_name("Riverkeeper-Surveys-Volume", create_if_missing=True)
+
+# Image with FastAPI and dependencies
+image = modal.Image.debian_slim().pip_install(
+    "fastapi", 
+    "pandas", 
+    "uvicorn",
+    "requests",  
+    "openai"     
+)
+
+@app.function(volumes={"/data": vol}, image=image)
+@modal.asgi_app()
+def fastapi_app():
+    from fastapi import FastAPI, HTTPException, File, UploadFile
+    from pydantic import BaseModel, Field
+    from typing import Optional
+    import uuid
+    
+    # Import shared models and base schema
+    import sys
+    sys.path.append('/mount')  # Add project root to path
+    from api.models import SurveySubmission, TaskResponse
+    
+    # Import LLM processing functions and base schema
+    import re
+    import io
+    import difflib
+    from typing import List, Dict, Any, Tuple
+    from base_schema import get_base_schema
+    
+    # Exact copy of LLM functions from api/worker.py
+    def ollama_chat(
+        system: str, 
+        user: str, 
+        model: str = "mistral", 
+        url: str = "http://localhost:11434/api/chat"
+    ) -> str:
+        """
+        Call Ollama LLM for column name mapping.
+        
+        Args:
+            system: System prompt with instructions
+            user: User prompt with source/target columns
+            model: Ollama model name
+            url: Ollama API endpoint
+            
+        Returns:
+            Raw LLM response text
+        """
+        import requests
+        r = requests.post(
+            url,
+            json={
+                "model": model,
+                "messages": [
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": user}
+                ],
+                "stream": False,
+                "options": {"temperature": 0, "num_predict": 800}
+            },
+            timeout=180,
+        )
+        r.raise_for_status()
+        return r.json()["message"]["content"]
+
+    def parse_llm_mapping_response(raw_response: str, target_cols: List[str]) -> pd.DataFrame:
+        """
+        Parse LLM response and extract column mappings.
+        
+        Args:
+            raw_response: Raw text from LLM
+            target_cols: List of target column names to ensure complete coverage
+            
+        Returns:
+            DataFrame with columns: target, source, score
+        """
+        # Extract CSV block from markdown-style code fence
+        m = re.search(r"```csv\s*(target,source,score[\s\S]*?)```", raw_response, flags=re.I)
+        if not m:
+            raise ValueError("No CSV block found in LLM response.")
+        csv_text = m.group(1)
+        
+        # Parse CSV
+        dfm = pd.read_csv(io.StringIO(csv_text))
+        if not {"target", "source", "score"}.issubset(dfm.columns):
+            raise ValueError("CSV missing required columns (target, source, score).")
+        
+        # Clean up types and values
+        dfm = dfm.astype({"target": "string", "source": "string", "score": "float"})
+        dfm["target"] = dfm["target"].str.strip()
+        dfm["source"] = dfm["source"].fillna("").str.strip()
+        
+        # Ensure all target columns are present
+        dfm = dfm.set_index("target").reindex(target_cols).reset_index()
+        dfm["score"] = dfm["score"].fillna(0.0)
+        
+        return dfm
+
+    def apply_fuzzy_fallback(
+        mapping_df: pd.DataFrame, 
+        source_cols: List[str], 
+        cutoff: float = 0.6
+    ) -> pd.DataFrame:
+        """
+        Fill in missing mappings using fuzzy string matching.
+        
+        Args:
+            mapping_df: DataFrame with target, source, score columns
+            source_cols: List of available source column names
+            cutoff: Minimum similarity score (0-1)
+            
+        Returns:
+            Updated mapping DataFrame
+        """
+        def best_fuzzy(target: str, pool: List[str], cutoff: float) -> str:
+            matches = difflib.get_close_matches(target, pool, n=1, cutoff=cutoff)
+            return matches[0] if matches else ""
+        
+        # Fill in empty source columns with fuzzy matches
+        needs_match = (mapping_df["source"] == "") | mapping_df["source"].isna()
+        mapping_df.loc[needs_match, "source"] = mapping_df.loc[needs_match, "target"].apply(
+            lambda t: best_fuzzy(t, source_cols, cutoff)
+        )
+        
+        return mapping_df
+
+
+    def map_columns_with_llm(
+        source_cols: List[str], 
+        target_cols: List[str],
+        model: str = "mistral"
+    ) -> Dict[str, str]:
+        """
+        Use LLM + fuzzy matching to map source columns to target schema.
+        
+        Args:
+            source_cols: Column names from incoming survey
+            target_cols: Standardized column names (base schema)
+            model: Ollama model to use
+            
+        Returns:
+            Dictionary mapping source -> target column names
+        """
+        # Build LLM prompt
+        SYSTEM = (
+            "You are a precise data engineer. Match SOURCE column names to TARGET column names by meaning."
+            "\nRules:\n"
+            "Return ONLY a fenced CSV block with header exactly: target,source,score\n"
+            "Include one row for EVERY TARGET (same order as provided). If no match, use empty source and score 0.0.\n"
+            "Each TARGET appears exactly once; do not invent names."
+        )
+        
+        USER = f"""SOURCE columns:
+{json.dumps(source_cols, ensure_ascii=False)}
+
+TARGET columns:
+{json.dumps(target_cols, ensure_ascii=False)}
+
+Output:
+```csv
+target,source,score
+... rows here ...
+```"""
+        
+        # Call LLM
+        print(f"Calling LLM to map {len(source_cols)} source cols to {len(target_cols)} target cols...")
+        raw_response = ollama_chat(system=SYSTEM, user=USER, model=model)
+        
+        # Parse response
+        mapping_df = parse_llm_mapping_response(raw_response, target_cols)
+        
+        # Apply fuzzy fallback for missing mappings
+        mapping_df = apply_fuzzy_fallback(mapping_df, source_cols, cutoff=0.6)
+        
+        # Build final mapping dictionary (source -> target)
+        rename_map = {
+            row["source"]: row["target"] 
+            for _, row in mapping_df.iterrows() 
+            if row["source"]
+        }
+        
+        print(f"Mapped {len(rename_map)} columns")
+        return rename_map
+
+    def process_survey_with_llm(
+        submission_data: Dict[str, Any],
+        target_schema: List[str]
+    ) -> Dict[str, Any]:
+        """
+        Core LLM processing function that:
+        1. Extracts question keys from responses
+        2. Uses LLM to map them to standardized column names
+        3. Transforms the data accordingly
+        4. Returns the mapped data (ready for database save)
+        
+        Args:
+            submission_data: The survey data to process
+            target_schema: List of standardized column names (your base schema)
+            
+        Returns:
+            Dict with mapped data and metadata
+        """
+        try:
+            print(f"Processing survey {submission_data.get('survey_id')}")
+            
+            # 1. Extract source column names from incoming responses
+            source_cols = list(submission_data.get("responses", {}).keys())
+            
+            if not source_cols:
+                raise ValueError("No response columns found in submission")
+            
+            # 2. Call LLM to map columns
+            rename_map = map_columns_with_llm(
+                source_cols=source_cols,
+                target_cols=target_schema,
+                model="mistral"  # or make this configurable
+            )
+            
+            # 3. Transform the data using the mapping
+            original_responses = submission_data["responses"]
+            mapped_responses = {}
+            
+            for source_col, target_col in rename_map.items():
+                if source_col in original_responses:
+                    mapped_responses[target_col] = original_responses[source_col]
+            
+            # 4. Build result
+            result = {
+                "survey_id": submission_data.get("survey_id"),
+                "respondent_id": submission_data.get("respondent_id"),
+                "client_key": submission_data.get("client_key"),
+                "mapped_responses": mapped_responses,
+                "column_mapping": rename_map,
+                "original_column_count": len(source_cols),
+                "mapped_column_count": len(mapped_responses)
+            }
+            
+            print(f"Mapping complete: {len(source_cols)} -> {len(mapped_responses)} columns")
+            
+            return result
+            
+        except Exception as e:
+            print(f"Error processing survey: {e}")
+            raise
+    
+    # Create FastAPI instance
+    web_app = FastAPI(title="Survey Data API", description="Survey ingestion with Modal storage")
+    
+    @web_app.post("/submit", response_model=TaskResponse)
+    async def submit_survey(file: UploadFile = File(...)):
+        """Submit survey CSV file with LLM column mapping to Modal volume."""
+        try:
+            task_id = str(uuid.uuid4())
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            
+            # Read and process CSV file
+            contents = await file.read()
+            csv_data = contents.decode('utf-8')
+            
+            # Parse CSV into DataFrame
+            df = pd.read_csv(io.StringIO(csv_data))
+            
+            if df.empty:
+                raise ValueError("CSV file is empty")
+            
+            
+            # Extract metadata from first row or filename
+            survey_id = file.filename.replace('.csv', '') if file.filename else f"survey_{timestamp}"
+            
+            #update the neon datalake in the correct place
+            raw_result = update_neon_table(
+            engine= getengine(),
+            name_of_neon_table= getdatalakename(),
+            new_df=df.copy(),
+            survey_name= survey_id
+            )
+            
+            # Get base schema for column mapping
+            target_schema = get_base_schema()
+            
+            # Process each row with LLM column mapping
+            print(f"Starting LLM processing for survey {survey_id} with {len(df)} rows")
+            
+            # Extract source columns from CSV headers
+            source_cols = df.columns.tolist()
+            
+            # Create submission data structure for LLM processing
+            submission_data = {
+                "survey_id": survey_id,
+                "client_key": "csv_upload",  # Default for CSV uploads
+                "respondent_id": None,
+                "responses": {col: True for col in source_cols}  # Use column names as responses
+            }
+            
+            # Process with LLM column mapping
+            processed_data = process_survey_with_llm(submission_data, target_schema)
+            
+            # File paths
+            json_file = f"/data/surveys/{survey_id}_{timestamp}.json"
+            csv_file = f"/data/surveys_processed.csv"
+            mapped_csv_file = f"/data/surveys_mapped.csv"
+            
+            # Ensure directory exists
+            os.makedirs("/data/surveys", exist_ok=True)
+            
+            #I think this can be dropped now that neon is in place
+            # Write JSON (raw data lake)
+            with open(json_file, "w") as f:
+                json.dump({
+                    "original_csv_data": csv_data,
+                    "processed_data": processed_data,
+                    "timestamp": timestamp,
+                    "filename": file.filename
+                }, f, indent=2)
+            
+            # Write original CSV to raw storage
+            original_csv_path = f"/data/surveys/{survey_id}_{timestamp}_original.csv"
+            with open(original_csv_path, "w") as f:
+                f.write(csv_data)
+            
+            # Process and store mapped data based on column mapping
+            rename_map = processed_data.get("column_mapping", {})
+            
+            if rename_map and not df.empty:
+                # Apply column mapping to the actual data
+                mapped_df = df.rename(columns=rename_map)
+                
+                # Add metadata columns
+                mapped_df["survey_id"] = survey_id
+                mapped_df["timestamp"] = timestamp
+                mapped_df["original_column_count"] = len(source_cols)
+                mapped_df["mapped_column_count"] = len(rename_map)
+                
+                # Append to mapped CSV file
+                if os.path.exists(mapped_csv_file):
+                    existing_mapped_df = pd.read_csv(mapped_csv_file)
+                    combined_mapped_df = pd.concat([existing_mapped_df, mapped_df], ignore_index=True, sort=False)
+                    combined_mapped_df.to_csv(mapped_csv_file, index=False)
+                else:
+                    mapped_df.to_csv(mapped_csv_file, index=False)
+            
+            # Store original data in raw CSV
+            df["survey_id"] = survey_id
+            df["timestamp"] = timestamp
+            
+            if os.path.exists(csv_file):
+                existing_df = pd.read_csv(csv_file)
+                combined_df = pd.concat([existing_df, df], ignore_index=True, sort=False)
+                combined_df.to_csv(csv_file, index=False)
+            else:
+                df.to_csv(csv_file, index=False)
+            
+            # Commit changes to volume
+            vol.commit()
+            
+            print(f"Survey {survey_id} processed successfully with LLM mapping")
+            
+            return TaskResponse(
+                message=f"CSV submitted and processed with LLM mapping. Processed {len(df)} rows, mapped {len(rename_map)} columns.",
+                task_id=task_id,
+                survey_id=survey_id,
+                respondent_id=f"{len(df)}_rows"
+            )
+            
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=str(e))
+    
+    @web_app.get("/summary")
+    def get_summary():
+        """Get summary of stored data."""
+        #TODO - add Neon Summary in here as well
+        try:
+            # Reload volume to see latest changes
+            vol.reload()
+            
+            csv_file = "/data/surveys_processed.csv"
+            
+            if os.path.exists(csv_file):
+                df = pd.read_csv(csv_file)
+                return {
+                    "status": "success",
+                    "total_responses": len(df),
+                    "unique_surveys": df["survey_id"].nunique() if "survey_id" in df.columns else 0,
+                    "columns": list(df.columns),
+                    "sample_data": df.head(3).to_dict("records") if len(df) > 0 else []
+                }
+            else:
+                return {
+                    "status": "success", 
+                    "total_responses": 0,
+                    "message": "No data found"
+                }
+        except Exception as e:
+            return {"status": "error", "error": str(e)}
+    
+    return web_app
